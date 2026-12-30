@@ -54,7 +54,7 @@ export function createMock({ budgets = 403 } = {}) {
       return send(200, { budgets: ["open", "chat"].map((k) => ({
         budget_ref: `key#id-${k}`, windows: [{ window: "lifetime", limit_micro: 50000000, spent_micro: k === "open" ? 10000000 : 1 }],
         scope_type: "key", scope_id: `id-${k}`, status: "active", hard_stop: true,
-      })) })
+      })).concat({ budget_ref: "org#o1", windows: [{ window: "month", limit_micro: 90000000, spent_micro: 1000000 }], scope_type: "org" }) })
     }
     if (!name) return send(404, { error: { code: "not_found", message: "no such path" } })
     if (SCOPE[who] && !SCOPE[who].includes(name)) {

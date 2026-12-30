@@ -4,7 +4,7 @@ import {
 } from "./surplus.mjs"
 
 const PROVIDER = "surplus"
-const MARKET_TTL = 10 * 60_000
+const LIST_TTL = 10 * 60_000
 const WINDOWS = { day: "每日", week: "每周", month: "每月", total: "总额", lifetime: "总额" }
 const SCOPES = { key: "", member: "成员", workspace: "工作区", org: "组织" }
 
@@ -32,7 +32,7 @@ export default async function SurplusPlugin({ client }) {
 
   let market = { at: 0, rows: new Map() }
   async function readMarket(signal) {
-    if (Date.now() - market.at < MARKET_TTL) return market.rows
+    if (Date.now() - market.at < LIST_TTL) return market.rows
     try {
       const { status, body } = await getJson(origin, "/api/markets", "", { signal, timeout: 8000 })
       if (status === 200 && Array.isArray(body?.markets)) {
@@ -42,6 +42,18 @@ export default async function SurplusPlugin({ client }) {
       // Prices only: the models are listed without them.
     }
     return market.rows
+  }
+
+  // Magpie lists again every minute or so, and each list is close to 1 MB.
+  const lists = new Map()
+  async function readModels(key, signal, refresh) {
+    const kept = lists.get(key)
+    if (kept && !refresh && Date.now() - kept.at < LIST_TTL) return kept.rows
+    const { status, body } = await getJson(origin, "/v1/models?type=text", key, { signal })
+    if (status === 401) throw refused("Surplus 不认这个 key：可能填错、已撤销或已过期。")
+    if (status !== 200 || !Array.isArray(body?.data)) throw new Error(`读取 Surplus 模型列表失败（HTTP ${status}）`)
+    lists.set(key, { at: Date.now(), rows: body.data })
+    return body.data
   }
 
   const save = (auth, facts) =>
@@ -78,19 +90,17 @@ export default async function SurplusPlugin({ client }) {
 
     provider: {
       id: PROVIDER,
-      async models(_provider, { auth, signal }) {
+      async models(_provider, { auth, signal, refresh }) {
         if (auth?.type !== "api") return {}
         checkKind(auth.key)
-        const [list, prices] = await Promise.all([getJson(origin, "/v1/models?type=text", auth.key, { signal }), readMarket(signal)])
-        if (list.status === 401) throw refused("Surplus 不认这个 key：可能填错、已撤销或已过期。")
-        if (list.status !== 200 || !Array.isArray(list.body?.data)) throw new Error(`读取 Surplus 模型列表失败（HTTP ${list.status}）`)
+        const [rows, prices] = await Promise.all([readModels(auth.key, signal, refresh), readMarket(signal)])
         const facts = auth.metadata?.endpoints ? auth.metadata : await detect(auth, signal)
         const { endpoints } = facts
         if (Object.values(endpoints).every((v) => v === "no")) {
           throw new Error("这个 key 没有开通 Chat、Responses 或 Messages 端点。请在 Surplus 里修改 key，再点“重新检测端点”。")
         }
         return Object.fromEntries(
-          list.body.data.map((row) => toModel(row, prices.get(row?.id), facts, origin)).filter(Boolean).map((m) => [m.id, m])
+          rows.map((row) => toModel(row, prices.get(row?.id), facts, origin)).filter(Boolean).map((m) => [m.id, m])
         )
       },
     },
@@ -166,8 +176,9 @@ export default async function SurplusPlugin({ client }) {
         const note = (name, display) => windows.push({ name, display, aside: true })
 
         const balance = money.status === 200 ? dollars(money.body?.credit_balance_usdc) : undefined
-        if (balance === undefined) note("账户余额", money.status === 403 ? "这个 key 无权读取" : "暂时读不到")
-        else windows.push({ name: "账户余额", balance, unit: "USD", balanceText: usd(balance) })
+        // Words, not an amount: Magpie adds the accounts' amounts up, and the
+        // keys of one Surplus account share one balance.
+        note("账户余额（共用）", balance !== undefined ? usd(balance) : money.status === 403 ? "这个 key 无权读取" : "暂时读不到")
 
         const budgets = spend.status === 200 ? budgetsOf(spend.body, facts.keyId) : []
         const hit = seen.get(key)?.budget
@@ -175,12 +186,19 @@ export default async function SurplusPlugin({ client }) {
           budgets.push({ scope: "key", window: hit.window, limit: dollars(hit.limit_micro), spent: dollars(hit.spent_micro), resetsAt: hit.resets_at })
         }
         for (const b of budgets) {
+          const name = `${SCOPES[b.scope] ?? ""}预算（${WINDOWS[b.window] ?? b.window ?? "总额"}）`
+          const display = `${b.spent === undefined ? "?" : usd(b.spent)} / ${usd(b.limit)}`
+          // Shared by several keys, as the balance is.
+          if (b.scope !== "key") {
+            note(name, display)
+            continue
+          }
           windows.push({
-            name: `${SCOPES[b.scope] ?? ""}预算（${WINDOWS[b.window] ?? b.window ?? "总额"}）`,
+            name,
             ...(b.spent === undefined ? {} : { used: (b.spent / b.limit) * 100, amount: b.spent }),
             limit: b.limit,
             unit: "USD",
-            display: `${b.spent === undefined ? "?" : usd(b.spent)} / ${usd(b.limit)}`,
+            display,
             resetsAt: b.resetsAt,
           })
         }

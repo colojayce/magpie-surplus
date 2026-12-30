@@ -22,7 +22,7 @@ async function account(key, options) {
   const getAuth = async () => structuredClone(auth)
   return {
     ...mock, hooks, getAuth,
-    models: () => hooks.provider.models({ models: {} }, { auth: structuredClone(auth) }),
+    models: (more) => hooks.provider.models({ models: {} }, { auth: structuredClone(auth), ...more }),
     usage: () => hooks.auth.usage(getAuth, {}),
     call: async (path, body, headers = {}) =>
       (await hooks.auth.loader(getAuth)).fetch(`${mock.origin}${path}`, { method: "POST", headers, body: JSON.stringify(body) }),
@@ -66,10 +66,13 @@ test("text models are listed on every protocol the key has, at the trusted price
   // A key that allows untrusted sellers is routed to cheaper offers.
   assert.equal((await (await account(KEYS.messages)).models())["deepseek-x"].cost.input, 0.009)
   assert.equal((await a.getAuth()).metadata.email, "label open · inf_open…aaaa")
-  // Kept with the key, so a second listing asks nothing more of the endpoints.
+  // Kept with the key, so a second listing asks Surplus nothing.
   const asked = a.calls.length
   await a.models()
-  assert.equal(a.calls.slice(asked).filter((c) => c.method === "POST").length, 0)
+  assert.equal(a.calls.length, asked)
+  // Until the user refreshes the list.
+  await a.models({ refresh: true })
+  assert.deepEqual(a.calls.slice(asked).map((c) => c.path), ["/v1/models"])
 })
 
 test("a key that can't serve says why", async () => {
@@ -115,7 +118,8 @@ test("the card shows balance, endpoints and limits, and no budget it can't read"
   const a = await account(KEYS.chat)
   await a.models()
   const c = await card(a)
-  assert.equal(c["账户余额"].balanceText, "$142.18")
+  assert.equal(c["账户余额（共用）"].display, "$142.18")
+  assert.equal(c["账户余额（共用）"].balance, undefined)
   assert.equal(c["预算"].display, "这个 key 无权读取")
   assert.equal(c["预算"].used, undefined)
   assert.equal(c["端点"].display, "Chat ✓ · Responses ✗ · Messages ✗")
@@ -130,6 +134,9 @@ test("a budget is this key's own", async () => {
   const c = await card(a)
   assert.equal(c["预算（总额）"].display, "$10.00 / $50.00")
   assert.equal(c["预算（总额）"].used, 20)
+  // One shared with other keys is told in words, so Magpie doesn't add it up.
+  assert.equal(c["组织预算（每月）"].display, "$1.00 / $90.00")
+  assert.equal(c["组织预算（每月）"].limit, undefined)
 })
 
 test("a budget run out is learned from the refusal, which the agent still gets", async () => {
